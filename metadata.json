@@ -1,0 +1,10 @@
+{
+  "name": "Remix AI Talent",
+  "description": "AI Interview Agent platform for realistic, personalized interview simulations with instant feedback and performance analytics.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
