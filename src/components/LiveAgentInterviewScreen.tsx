@@ -561,37 +561,117 @@ export const LiveAgentInterviewScreen: React.FC<LiveAgentInterviewScreenProps> =
                   </div>
                 </div>
 
-                {/* Turn-by-Turn Question Breakdown */}
+                {/* Turn-by-Turn Adaptive Question Breakdown */}
                 {(() => {
+                  const turns = feedback?.turns;
                   const qaPairs = feedback?.qaPairs || extractQAPairsFromMessages(messages);
-                  if (!qaPairs || qaPairs.length === 0) return null;
+                  if ((!turns || turns.length === 0) && (!qaPairs || qaPairs.length === 0)) return null;
 
                   return (
-                    <div className="p-4 rounded-xl bg-black/40 border border-white/10 text-left space-y-4">
-                      <div className="flex items-center justify-between border-b border-white/10 pb-2">
-                        <div className="font-bold text-cyan-400 flex items-center space-x-1.5">
-                          <BookOpen className="w-4 h-4" />
-                          <span>Turn-by-Turn Question Breakdown</span>
+                    <div className="p-4 sm:p-5 rounded-2xl bg-black/50 border border-white/10 text-left space-y-4">
+                      <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+                        <div className="font-bold text-cyan-400 flex items-center space-x-2 text-sm">
+                          <BookOpen className="w-4 h-4 text-cyan-400" />
+                          <span>Turn-by-Turn Adaptive Evaluation Breakdown</span>
                         </div>
-                        <span className="text-[10px] text-cyan-300 bg-cyan-500/10 px-2 py-0.5 rounded-full border border-cyan-500/20 font-mono">
-                          {qaPairs.length} Turns Captured
+                        <span className="text-[10px] text-cyan-300 bg-cyan-500/10 px-2.5 py-0.5 rounded-full border border-cyan-500/20 font-mono">
+                          {turns?.length || qaPairs.length} Turns Completed
                         </span>
                       </div>
 
-                      <div className="space-y-3">
-                        {qaPairs.map((pair: { question: string; answer: string }, i: number) => (
-                          <div key={i} className="p-3 rounded-lg bg-white/5 border border-white/5 space-y-1.5">
-                            <div className="text-[11px] font-semibold text-cyan-400">Question {i + 1}:</div>
-                            <div className="text-xs font-bold text-white leading-relaxed">"{pair.question}"</div>
-                            <div className="p-2.5 rounded bg-black/60 text-xs text-gray-200 font-mono mt-1 border border-white/5">
-                              <span className="text-cyan-400 font-sans font-semibold block mb-0.5 text-[11px]">
-                                {candidate.member.name}'s Response:
-                              </span>
-                              "{pair.answer}"
+                      {turns && turns.length > 0 ? (
+                        <div className="space-y-3.5">
+                          {turns.map((turn: any, i: number) => {
+                            const adaptBadgeMap: Record<string, { label: string; style: string }> = {
+                              simplified_basics: { label: "Simplified Basics", style: "bg-amber-500/10 border-amber-500/30 text-amber-300" },
+                              short_clarification: { label: "Short Clarification", style: "bg-blue-500/10 border-blue-500/30 text-blue-300" },
+                              probe_missing: { label: "Probe Missing Concept", style: "bg-purple-500/10 border-purple-500/30 text-purple-300" },
+                              increased_difficulty: { label: "Increased Difficulty", style: "bg-emerald-500/10 border-emerald-500/30 text-emerald-300" },
+                              topic_pivot: { label: "Topic Transition", style: "bg-cyan-500/10 border-cyan-500/30 text-cyan-300" }
+                            };
+
+                            const adaptInfo = adaptBadgeMap[turn.adaptationType] || { label: "Adaptive Follow-up", style: "bg-indigo-500/10 border-indigo-500/30 text-indigo-300" };
+                            const scoreColor = (turn.overallTurnScore || 70) >= 80 ? "text-emerald-400 bg-emerald-500/10 border-emerald-500/30" : (turn.overallTurnScore || 70) >= 60 ? "text-amber-400 bg-amber-500/10 border-amber-500/30" : "text-rose-400 bg-rose-500/10 border-rose-500/30";
+
+                            return (
+                              <div key={i} className="p-4 rounded-xl bg-white/[0.03] border border-white/10 space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 pb-1.5">
+                                  <div className="flex items-center space-x-2">
+                                    <span className="text-[11px] font-mono font-bold text-cyan-400">Turn {turn.turnNumber || i + 1}:</span>
+                                    <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${adaptInfo.style}`}>
+                                      {adaptInfo.label}
+                                    </span>
+                                  </div>
+                                  <div className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded-full border ${scoreColor}`}>
+                                    Score: {turn.overallTurnScore || 70}/100
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <span className="text-[11px] text-gray-400 block mb-0.5 font-medium">Interviewer Question:</span>
+                                  <div className="text-xs font-bold text-white leading-relaxed">"{turn.questionAsked}"</div>
+                                </div>
+
+                                <div className="p-2.5 rounded bg-black/60 text-xs text-gray-200 font-mono border border-white/5">
+                                  <span className="text-cyan-400 font-sans font-semibold block mb-0.5 text-[11px]">
+                                    {candidate.member.name}'s Response:
+                                  </span>
+                                  "{turn.candidateAnswer}"
+                                </div>
+
+                                {turn.reasonForFollowUp && (
+                                  <div className="p-2.5 rounded bg-indigo-950/30 border border-indigo-500/20 text-[11px] text-indigo-200 leading-relaxed">
+                                    <span className="font-semibold text-indigo-400 block flex items-center space-x-1 mb-0.5">
+                                      <Sparkles className="w-3 h-3 text-indigo-400 inline mr-1" />
+                                      Why Next Question Was Adapted:
+                                    </span>
+                                    <span>{turn.reasonForFollowUp}</span>
+                                  </div>
+                                )}
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] pt-1">
+                                  {turn.strengths && turn.strengths.length > 0 && (
+                                    <div className="p-2 rounded bg-emerald-950/20 border border-emerald-500/20 text-emerald-300">
+                                      <span className="font-semibold text-emerald-400 block text-[10px]">Turn Strengths:</span>
+                                      <ul className="list-disc list-inside space-y-0.5">
+                                        {turn.strengths.map((st: string, idx: number) => (
+                                          <li key={idx}>{st}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+
+                                  {turn.missingConcepts && turn.missingConcepts.length > 0 && (
+                                    <div className="p-2 rounded bg-rose-950/20 border border-rose-500/20 text-rose-300">
+                                      <span className="font-semibold text-rose-400 block text-[10px]">Missing Concepts:</span>
+                                      <ul className="list-disc list-inside space-y-0.5">
+                                        {turn.missingConcepts.map((mc: string, idx: number) => (
+                                          <li key={idx}>{mc}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {qaPairs.map((pair: { question: string; answer: string }, i: number) => (
+                            <div key={i} className="p-3 rounded-lg bg-white/5 border border-white/5 space-y-1.5">
+                              <div className="text-[11px] font-semibold text-cyan-400">Question {i + 1}:</div>
+                              <div className="text-xs font-bold text-white leading-relaxed">"{pair.question}"</div>
+                              <div className="p-2.5 rounded bg-black/60 text-xs text-gray-200 font-mono mt-1 border border-white/5">
+                                <span className="text-cyan-400 font-sans font-semibold block mb-0.5 text-[11px]">
+                                  {candidate.member.name}'s Response:
+                                </span>
+                                "{pair.answer}"
+                              </div>
                             </div>
-                          </div>
-                        ))}
-                      </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   );
                 })()}

@@ -282,6 +282,7 @@ export default function App() {
               onCompleteSessionWithFeedback={(fb) => {
                 const scoreVal = fb.overallScore || 82;
                 const getLabel = (s: number) => s >= 80 ? 'Success' : s >= 65 ? 'Warning' : 'Needs Focus';
+                const turns = fb.turns || [];
 
                 const report: FeedbackReport = {
                   overallScore: scoreVal,
@@ -313,8 +314,38 @@ export default function App() {
                   candidateRole: selectedCandidate.member.jobRole,
                   candidateId: selectedCandidate.member.id,
                   gaps: fb.weaknesses || fb.gaps || [],
-                  nextSteps: fb.recommendations || fb.next || []
+                  nextSteps: fb.recommendations || fb.next || [],
+                  turns
                 };
+
+                let sessionQuestions = activeQuestions;
+                let sessionAnswers: Record<string, string> = {};
+                let sessionEvals: Record<string, AnswerEvaluation> = {};
+
+                if (turns.length > 0) {
+                  sessionQuestions = turns.map((t: any, i: number) => ({
+                    id: `q-${i + 1}`,
+                    question: t.questionAsked,
+                    topic: setupForm.topic || 'Technical',
+                    difficulty: setupForm.difficulty || 'Medium',
+                    timeLimitSeconds: 300
+                  }));
+                  sessionAnswers = turns.reduce((acc: any, t: any, i: number) => {
+                    acc[`q-${i + 1}`] = t.candidateAnswer;
+                    return acc;
+                  }, {});
+                  sessionEvals = turns.reduce((acc: any, t: any, i: number) => {
+                    acc[`q-${i + 1}`] = {
+                      confidenceScore: t.correctnessScore,
+                      toneScore: t.depthScore,
+                      toneDescription: t.adaptationType || 'Adaptive Evaluation',
+                      feedback: t.reasonForFollowUp,
+                      keyStrengths: t.strengths || [],
+                      areasToImprove: t.missingConcepts || []
+                    };
+                    return acc;
+                  }, {});
+                }
 
                 const newSession: InterviewSession = {
                   id: `session-${Date.now()}`,
@@ -325,10 +356,11 @@ export default function App() {
                   topic: setupForm.topic || 'Technical',
                   difficulty: setupForm.difficulty || 'Medium',
                   date: 'Just now',
-                  questions: activeQuestions,
-                  userAnswers: {},
-                  evaluations: {},
-                  report
+                  questions: sessionQuestions,
+                  userAnswers: sessionAnswers,
+                  evaluations: sessionEvals,
+                  report,
+                  turns
                 };
 
                 setSessions((prev) => [newSession, ...prev]);

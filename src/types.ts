@@ -52,6 +52,27 @@ export interface AnswerEvaluation {
   areasToImprove: string[];
 }
 
+export type AdaptationType = 
+  | 'simplified_basics' 
+  | 'short_clarification' 
+  | 'probe_missing' 
+  | 'increased_difficulty' 
+  | 'topic_pivot';
+
+export interface TurnEvaluation {
+  turnNumber: number;
+  questionAsked: string;
+  candidateAnswer: string;
+  correctnessScore: number;
+  depthScore: number;
+  reasoningScore: number;
+  overallTurnScore: number;
+  strengths: string[];
+  missingConcepts: string[];
+  adaptationType: AdaptationType;
+  reasonForFollowUp: string;
+}
+
 export interface FeedbackReport {
   overallScore: number;
   readinessLevel: string;
@@ -83,6 +104,7 @@ export interface FeedbackReport {
   candidateId?: string;
   gaps?: string[];
   nextSteps?: string[];
+  turns?: TurnEvaluation[];
 }
 
 export interface InterviewSession {
@@ -98,4 +120,5 @@ export interface InterviewSession {
   candidateName?: string;
   candidateRole?: string;
   candidateId?: string;
+  turns?: TurnEvaluation[];
 }

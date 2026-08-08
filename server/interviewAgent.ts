@@ -1,36 +1,84 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { COHORT_CURRICULUM, CANDIDATE_PROFILES, CandidateProfile } from "../src/data/cohortData";
 
-interface Message {
+export type AdaptationType = 
+  | 'simplified_basics' 
+  | 'short_clarification' 
+  | 'probe_missing' 
+  | 'increased_difficulty' 
+  | 'topic_pivot';
+
+export interface TurnEvaluation {
+  turnNumber: number;
+  questionAsked: string;
+  candidateAnswer: string;
+  correctnessScore: number;
+  depthScore: number;
+  reasoningScore: number;
+  overallTurnScore: number;
+  strengths: string[];
+  missingConcepts: string[];
+  adaptationType: AdaptationType;
+  reasonForFollowUp: string;
+}
+
+export interface Message {
   role: 'user' | 'assistant';
   content: string;
 }
 
-interface FeedbackReportPayload {
+export interface FeedbackReportPayload {
   overallScore: number;
   readinessLevel: string;
   interviewSummary: string;
   summary: string;
+  scores: {
+    communicationClarity: number;
+    technicalKnowledge: number;
+    problemSolving: number;
+    culturalFit: number;
+  };
+  statusLabels: {
+    communicationClarity: string;
+    technicalKnowledge: string;
+    problemSolving: string;
+    culturalFit: string;
+  };
+  summaries: {
+    communicationClarity: string;
+    technicalKnowledge: string;
+    problemSolving: string;
+    culturalFit: string;
+  };
   strengths: string[];
   weaknesses: string[];
   gaps: string[];
   topicsToRevise: string[];
   recommendations: string[];
   next: string[];
+  turns: TurnEvaluation[];
+  candidateName?: string;
+  candidateRole?: string;
+  candidateId?: string;
 }
 
-interface InterviewSessionState {
+export interface InterviewSessionState {
   sessionId: string;
   candidate: CandidateProfile;
   history: Message[];
   questionsAskedCount: number;
   coveredDays: number[];
+  turns: TurnEvaluation[];
   isDone: boolean;
   feedback?: FeedbackReportPayload;
 }
 
 // In-memory sessions store
 const sessionsStore = new Map<string, InterviewSessionState>();
+
+export function getSession(sessionId: string): InterviewSessionState | undefined {
+  return sessionsStore.get(sessionId);
+}
 
 function getGeminiClient() {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -45,6 +93,24 @@ function getGeminiClient() {
       },
     },
   });
+}
+
+async function callGeminiApi(ai: GoogleGenAI, options: { contents: any; config?: any }) {
+  try {
+    return await ai.models.generateContent({
+      model: "gemini-3.6-flash",
+      ...options,
+    });
+  } catch (_err) {
+    try {
+      return await ai.models.generateContent({
+        model: "gemini-3.1-flash-lite",
+        ...options,
+      });
+    } catch (_fallbackErr) {
+      return null;
+    }
+  }
 }
 
 /**
@@ -69,12 +135,13 @@ export async function processInterviewRequest(body: any): Promise<any> {
       history: [],
       questionsAskedCount: 0,
       coveredDays: [],
+      turns: [],
       isDone: false
     };
 
     sessionsStore.set(sessionId, session);
 
-    // Generate initial greeting and Question 1
+    // Generate initial welcome and opening question
     const initialReply = await generateInitialQuestion(session);
     session.history.push({ role: 'assistant', content: initialReply.text });
     session.questionsAskedCount = 1;
@@ -84,71 +151,77 @@ export async function processInterviewRequest(body: any): Promise<any> {
 
     return {
       reply: initialReply.text,
-      done: false
+      done: false,
+      turns: session.turns,
+      questionsAskedCount: session.questionsAskedCount
     };
   }
 
-  // Case 2: Continuation turn (message provided)
+  // Case 2: Continuation turn
   if (session.isDone) {
     return {
       reply: "The interview session has already been completed.",
       done: true,
-      feedback: session.feedback
+      feedback: session.feedback,
+      turns: session.turns
     };
   }
 
-  if (message) {
-    session.history.push({ role: 'user', content: message });
+  if (!message || !message.trim()) {
+    return {
+      reply: "Please provide an answer to continue the interview.",
+      done: false,
+      turns: session.turns
+    };
   }
 
-  // Check if we reached 8 questions completed
-  if (session.questionsAskedCount >= 8) {
-    // End interview and generate structured feedback
-    const feedback = await generateFinalFeedback(session);
+  const candidateAnswer = message.trim();
+  session.history.push({ role: 'user', content: candidateAnswer });
+
+  // Get the last assistant message (the question being answered)
+  const assistantMsgs = session.history.filter(m => m.role === 'assistant');
+  const lastQuestionAsked = assistantMsgs[assistantMsgs.length - 1]?.content || "Technical Question";
+
+  // Evaluate candidate's answer and generate next adaptive question
+  const turnResult = await evaluateAndAdaptNextTurn(session, lastQuestionAsked, candidateAnswer);
+
+  // Store turn evaluation
+  session.turns.push(turnResult.turnEvaluation);
+
+  // Check if we should conclude the interview (e.g., after 5-8 questions or explicit completion)
+  const isMaxTurnsReached = session.questionsAskedCount >= 6; // 6 high-quality adaptive turns
+
+  if (isMaxTurnsReached) {
     session.isDone = true;
+    const feedback = await generateFinalFeedback(session);
     session.feedback = feedback;
 
-    const closingReply = `Thank you for completing your 31-Day AI Cohort Technical Interview! Based on your responses across ${session.coveredDays.length} key module days, I have generated your final technical assessment report below.`;
-
+    const closingReply = `Thank you ${session.candidate.member.name}! We've completed our adaptive technical evaluation across ${session.turns.length} interactive turns. I have synthesized your final performance assessment report below.`;
     session.history.push({ role: 'assistant', content: closingReply });
 
     return {
       reply: closingReply,
       done: true,
-      feedback
+      feedback,
+      turns: session.turns,
+      lastTurnEvaluation: turnResult.turnEvaluation
     };
   }
 
-  // Next Question turn
-  const nextReply = await generateNextQuestion(session);
-  session.history.push({ role: 'assistant', content: nextReply.text });
+  // Append next question to history
+  session.history.push({ role: 'assistant', content: turnResult.nextQuestionText });
   session.questionsAskedCount += 1;
-  if (nextReply.day && !session.coveredDays.includes(nextReply.day)) {
-    session.coveredDays.push(nextReply.day);
+  if (turnResult.day && !session.coveredDays.includes(turnResult.day)) {
+    session.coveredDays.push(turnResult.day);
   }
 
   return {
-    reply: nextReply.text,
-    done: false
+    reply: turnResult.nextQuestionText,
+    done: false,
+    turns: session.turns,
+    lastTurnEvaluation: turnResult.turnEvaluation,
+    questionsAskedCount: session.questionsAskedCount
   };
-}
-
-async function callGeminiApi(ai: GoogleGenAI, options: { contents: any; config?: any }) {
-  try {
-    return await ai.models.generateContent({
-      model: "gemini-3.6-flash",
-      ...options,
-    });
-  } catch (_err) {
-    try {
-      return await ai.models.generateContent({
-        model: "gemini-3.1-flash-lite",
-        ...options,
-      });
-    } catch (_fallbackErr) {
-      return null;
-    }
-  }
 }
 
 async function generateInitialQuestion(session: InterviewSessionState): Promise<{ text: string; day?: number }> {
@@ -159,26 +232,25 @@ async function generateInitialQuestion(session: InterviewSessionState): Promise<
 Candidate Name: ${c.member.name}
 Role: ${c.member.jobRole}
 Experience: ${c.member.yearsExperience} years (${c.member.education})
-Missions Status: Passed ${c.signals.missionsCompleted} missions, ${c.signals.missionsFirstTry} on first try, ${c.signals.commitDays} commit days.
-Missions Highlights: ${JSON.stringify(c.missions.slice(0, 8))}
+Curriculum Missions Passed: ${c.signals.missionsCompleted}/31
 `;
 
   if (ai) {
     try {
-      const prompt = `You are a senior technical AI interviewer conducting a professional 1-on-1 interview for the 31-Day Enterprise AI Cohort.
+      const prompt = `You are an expert technical AI interviewer conducting a live, adaptive technical interview.
 Candidate Context:
 ${candidateSummary}
 
 Curriculum Context:
 ${JSON.stringify(COHORT_CURRICULUM.modules)}
 
-Task:
-1. Warmly welcome ${c.member.name} in 1-2 sentences referencing their background as a ${c.member.jobRole}.
-2. Ask Question #1 focusing on a key topic from the curriculum (Day 7 Embeddings, Day 8 Vector Databases, or Day 10 RAG).
-3. Be conversational, direct, and professional. Ask exactly ONE clear technical question.
-4. Return a JSON object with:
-   - "text": string (the message to send to candidate)
-   - "day": number (the curriculum day number this question addresses)
+Instructions:
+1. Warmly welcome ${c.member.name} in 1 brief sentence referencing their role as ${c.member.jobRole}.
+2. Ask Question 1: A clear, natural, focused technical question based on core AI engineering concepts (e.g., vector embeddings, document chunking, or RAG architecture).
+3. Do NOT make the question too long or multi-part. Focus on exactly ONE thing.
+4. Return JSON:
+   - "text": string (greeting + Question 1)
+   - "day": number (curriculum day number, e.g. 7)
 `;
 
       const response = await callGeminiApi(ai, {
@@ -199,62 +271,82 @@ Task:
       if (response && response.text) {
         const parsed = JSON.parse(response.text);
         if (parsed.text) {
-          return {
-            text: parsed.text,
-            day: parsed.day || 7
-          };
+          return { text: parsed.text, day: parsed.day || 7 };
         }
       }
     } catch (e: any) {
-      console.warn("Gemini Initial Question warning (falling back):", e?.message || e);
+      console.warn("Gemini Initial Question warning:", e?.message || e);
     }
   }
 
-  const firstDay = c.missions[0]?.day || 7;
+  const initialDay = c.missions[0]?.day || 7;
   return {
-    text: `Hello ${c.member.name}! Welcome to your AI Cohort Technical Interview. As a ${c.member.jobRole} with ${c.member.yearsExperience} years of experience, we'll evaluate your technical depth across RAG, Vector Search, Agentic AI, and Production Systems.\n\nLet's start with Question 1 (Day ${firstDay} - Embeddings & Vector Space): How did you approach document chunking and vector space embeddings in your knowledge base implementation?`,
-    day: firstDay
+    text: `Hello ${c.member.name}! Welcome to your AI Technical Interview. As a ${c.member.jobRole}, let's begin with your hands-on AI architecture experience.\n\nQuestion 1: How did you handle document chunking and token overlap when designing your knowledge retrieval pipeline?`,
+    day: initialDay
   };
 }
 
-async function generateNextQuestion(session: InterviewSessionState): Promise<{ text: string; day?: number }> {
+/**
+ * Core Adaptive Logic: Evaluates candidate's previous answer and decides next question
+ */
+async function evaluateAndAdaptNextTurn(
+  session: InterviewSessionState,
+  lastQuestion: string,
+  candidateAnswer: string
+): Promise<{
+  turnEvaluation: TurnEvaluation;
+  nextQuestionText: string;
+  day: number;
+}> {
   const ai = getGeminiClient();
   const c = session.candidate;
-  const currentCount = session.questionsAskedCount + 1;
-
-  // Available Curriculum Days across the 8 questions
-  const availableDays = [7, 8, 10, 12, 16, 22, 28, 31];
-  const remainingDays = availableDays.filter(d => !session.coveredDays.includes(d));
-  const targetDay = remainingDays[0] || availableDays[(currentCount - 1) % availableDays.length];
-
-  // Get the candidate's last answer
-  const userMessages = session.history.filter(m => m.role === 'user');
-  const lastUserAnswer = userMessages[userMessages.length - 1]?.content || '';
+  const turnNum = session.turns.length + 1;
 
   if (ai) {
     try {
       const transcript = session.history.map(m => `${m.role.toUpperCase()}: ${m.content}`).join("\n");
 
-      const prompt = `You are a senior technical interviewer for the 31-Day AI Cohort.
-Candidate: ${c.member.name} (${c.member.jobRole}, ${c.member.yearsExperience} yrs experience)
-Current Question Number: ${currentCount} of 8.
-Days Covered So Far: ${session.coveredDays.join(", ")}
-Target Curriculum Day for Next Question: Day ${targetDay} (Title: ${COHORT_CURRICULUM.days.find(d => d.day === targetDay)?.title || 'AI Architecture'})
+      const prompt = `You are an expert adaptive AI technical interviewer.
 
-Full Interview Transcript So Far:
+Candidate: ${c.member.name} (${c.member.jobRole}, ${c.member.yearsExperience} yrs exp)
+Current Turn Number: ${turnNum}
+
+Previous Question Asked:
+"${lastQuestion}"
+
+Candidate's Answer:
+"${candidateAnswer}"
+
+Full Conversation History:
 ${transcript}
 
-Candidate's Most Recent Answer:
-"${lastUserAnswer}"
+TASK & ADAPTATION RULES:
+1. Evaluate the candidate's answer for correctness, depth, reasoning, relevance, and evidence.
+2. Determine the Adaptation Strategy based on the candidate's answer:
+   - "simplified_basics": Choose if candidate said "I don't know", "not sure", "haven't used this", "pass", or showed total confusion. Formulate a simpler, fundamental question testing core basics.
+   - "short_clarification": Choose if candidate gave a brief, vague, or incomplete answer (< 20 words or lacking specific detail). Ask a short clarification on what they mentioned.
+   - "probe_missing": Choose if candidate gave a partially correct answer but missed a key concept (e.g. mentioned chunking but missed overlap, or mentioned vector search without index choice). Ask directly about that missing concept.
+   - "increased_difficulty": Choose if candidate gave a thorough, highly technical answer. Increase difficulty to probe advanced edge cases, scale constraints, GPU/latency trade-offs, or production failure modes.
+   - "topic_pivot": Choose if candidate answered thoroughly and it is natural to transition to the next AI curriculum topic (e.g., from RAG to Agentic Tool Calling or Model Context Protocol).
 
-CRITICAL INSTRUCTIONS:
-1. You MUST acknowledge or react to specific technical points the candidate mentioned in their last answer (e.g. if they mentioned chunking, cosine similarity, function schemas, HNSW, or Docker).
-2. Formulate Question #${currentCount} so that it directly adapts to and builds upon what the candidate just said, while transitioning into Day ${targetDay} concepts.
-3. NEVER repeat a question previously asked.
-4. Keep your message conversational, direct, and ask exactly ONE technical question.
-5. Return JSON with:
-   - "text": string
-   - "day": number
+3. State the exact reason why the follow-up question was chosen in "reasonForFollowUp".
+4. Formulate the "nextQuestionText":
+   - MUST be short, natural, conversational, and focused on ONE thing at a time.
+   - MUST build directly on what the candidate just said.
+
+Return JSON strictly matching schema:
+{
+  "correctnessScore": number (0-100),
+  "depthScore": number (0-100),
+  "reasoningScore": number (0-100),
+  "overallTurnScore": number (0-100),
+  "strengths": ["string"],
+  "missingConcepts": ["string"],
+  "adaptationType": "simplified_basics" | "short_clarification" | "probe_missing" | "increased_difficulty" | "topic_pivot",
+  "reasonForFollowUp": "string",
+  "nextQuestionText": "string",
+  "day": number (curriculum day number)
+}
 `;
 
       const response = await callGeminiApi(ai, {
@@ -264,124 +356,271 @@ CRITICAL INSTRUCTIONS:
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              text: { type: Type.STRING },
+              correctnessScore: { type: Type.NUMBER },
+              depthScore: { type: Type.NUMBER },
+              reasoningScore: { type: Type.NUMBER },
+              overallTurnScore: { type: Type.NUMBER },
+              strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
+              missingConcepts: { type: Type.ARRAY, items: { type: Type.STRING } },
+              adaptationType: { type: Type.STRING },
+              reasonForFollowUp: { type: Type.STRING },
+              nextQuestionText: { type: Type.STRING },
               day: { type: Type.NUMBER }
             },
-            required: ["text", "day"]
+            required: [
+              "correctnessScore",
+              "depthScore",
+              "reasoningScore",
+              "overallTurnScore",
+              "strengths",
+              "missingConcepts",
+              "adaptationType",
+              "reasonForFollowUp",
+              "nextQuestionText",
+              "day"
+            ]
           }
         }
       });
 
       if (response && response.text) {
         const parsed = JSON.parse(response.text);
-        if (parsed.text && parsed.text.trim().length > 10) {
+        if (parsed.nextQuestionText && parsed.reasonForFollowUp) {
+          const validAdaptation: AdaptationType = (
+            ['simplified_basics', 'short_clarification', 'probe_missing', 'increased_difficulty', 'topic_pivot'].includes(parsed.adaptationType)
+              ? parsed.adaptationType
+              : 'probe_missing'
+          ) as AdaptationType;
+
+          const turnEval: TurnEvaluation = {
+            turnNumber: turnNum,
+            questionAsked: lastQuestion,
+            candidateAnswer,
+            correctnessScore: Math.min(100, Math.max(0, parsed.correctnessScore || 70)),
+            depthScore: Math.min(100, Math.max(0, parsed.depthScore || 70)),
+            reasoningScore: Math.min(100, Math.max(0, parsed.reasoningScore || 70)),
+            overallTurnScore: Math.min(100, Math.max(0, parsed.overallTurnScore || 70)),
+            strengths: parsed.strengths || ["Engaged with technical topic"],
+            missingConcepts: parsed.missingConcepts || [],
+            adaptationType: validAdaptation,
+            reasonForFollowUp: parsed.reasonForFollowUp
+          };
+
           return {
-            text: parsed.text,
-            day: parsed.day || targetDay
+            turnEvaluation: turnEval,
+            nextQuestionText: parsed.nextQuestionText,
+            day: parsed.day || 10
           };
         }
       }
     } catch (e: any) {
-      console.warn("Gemini Next Question warning (falling back):", e?.message || e);
+      console.warn("Gemini Turn Evaluation warning (falling back to adaptive engine):", e?.message || e);
     }
   }
 
-  return getDynamicFallbackQuestion(lastUserAnswer, currentCount, targetDay, c);
+  // Fallback Rule-Based Adaptive Engine if Gemini is unreachable or errored
+  return analyzeAnswerAndGenerateAdaptiveFallback(turnNum, lastQuestion, candidateAnswer, session);
 }
 
-function getDynamicFallbackQuestion(
-  lastAnswer: string,
-  questionNumber: number,
-  targetDay: number,
-  c: CandidateProfile
-): { text: string; day: number } {
-  const ansLower = lastAnswer.toLowerCase();
-  
-  // Acknowledge candidate's key phrase if present
-  let ack = "Thank you for detailing your approach.";
-  if (ansLower.includes("chunk") || ansLower.includes("overlap")) {
-    ack = "I appreciate how you addressed document chunking and overlap boundaries.";
-  } else if (ansLower.includes("vector") || ansLower.includes("embedding") || ansLower.includes("hnsw")) {
-    ack = "That makes sense regarding your vector index choice and similarity metric.";
-  } else if (ansLower.includes("rag") || ansLower.includes("retriev") || ansLower.includes("prompt")) {
-    ack = "Great insight on context retrieval and grounding the LLM prompt.";
-  } else if (ansLower.includes("agent") || ansLower.includes("tool") || ansLower.includes("mcp")) {
-    ack = "Building on your explanation of agent tool calling and state management...";
-  } else if (ansLower.includes("docker") || ansLower.includes("k8s") || ansLower.includes("kubernetes")) {
-    ack = "Solid points on containerizing and scaling AI microservices.";
-  }
-
-  // Dynamic non-repeating question bank indexed by questionNumber & targetDay
-  const questionBank: Record<number, { text: string; day: number }> = {
-    2: {
-      text: `${ack} For Question 2 (Day 8 - Vector Search & Indexing): How did you decide between flat index vs approximate nearest neighbor (like HNSW or IVF) in your vector database setup?`,
-      day: 8
-    },
-    3: {
-      text: `${ack} Moving to Question 3 (Day 10 - Advanced RAG & Grounding): When retrieved context is noisy or exceeds the context window, what re-ranking or filtering mechanisms did you implement?`,
-      day: 10
-    },
-    4: {
-      text: `${ack} Question 4 (Day 12 - Structured Outputs & Function Calling): How do you validate JSON schemas when the model calls external APIs, and how do you handle invalid tool parameters?`,
-      day: 12
-    },
-    5: {
-      text: `${ack} For Question 5 (Day 16 - ReAct Agents & Loop Control): How did you prevent infinite loops or cascading execution errors when your agent calls tools iteratively?`,
-      day: 16
-    },
-    6: {
-      text: `${ack} Moving to Question 6 (Day 22 - Multi-Agent Orchestration): How do you handle state sharing and routing between supervisor agents and specialized sub-agents?`,
-      day: 22
-    },
-    7: {
-      text: `${ack} Question 7 (Day 28 - Model Context Protocol): How did you implement JSON-RPC tool schemas and security boundaries when connecting your client to MCP servers?`,
-      day: 28
-    },
-    8: {
-      text: `${ack} Final Question (Day 31 - Kubernetes & Production Deployment): How do you configure GPU resource limits, health checks, and latency monitoring for your LLM endpoints in production?`,
-      day: 31
-    }
-  };
-
-  const defaultQ = questionBank[questionNumber] || {
-    text: `${ack} For Question ${questionNumber} (Day ${targetDay}): How did you address performance trade-offs, error handling, and latency optimization in this module?`,
-    day: targetDay
-  };
-
-  return defaultQ;
-}
-
-async function generateFinalFeedback(session: InterviewSessionState): Promise<FeedbackReportPayload> {
-  const ai = getGeminiClient();
+/**
+ * Intelligent Rule-Based Adaptive Engine Fallback
+ */
+function analyzeAnswerAndGenerateAdaptiveFallback(
+  turnNum: number,
+  lastQuestion: string,
+  answer: string,
+  session: InterviewSessionState
+): { turnEvaluation: TurnEvaluation; nextQuestionText: string; day: number } {
+  const ansLower = answer.toLowerCase().trim();
   const c = session.candidate;
 
-  if (ai) {
+  // 1. Check for "I don't know" or ignorance/confusion
+  const ignorancePatterns = /\b(don'?t know|no idea|not sure|never used|pass|haven'?t used|what is that|no experience|unfamiliar|clueless)\b/i;
+  const isIgnorant = ignorancePatterns.test(ansLower) || ansLower.length < 6;
+
+  // 2. Check for brief / weak answer
+  const words = ansLower.split(/\s+/).filter(Boolean);
+  const isBrief = !isIgnorant && words.length < 15;
+
+  // 3. Detect technical depth & keywords
+  const techKeywords = [
+    "vector", "embedding", "chunk", "overlap", "hnsw", "cosine", "rag", "retriev",
+    "rerank", "bm25", "agent", "mcp", "schema", "json", "prompt", "k8s", "docker",
+    "latency", "gpu", "scale", "vertex", "gemini", "index"
+  ];
+  const matchedTech = techKeywords.filter(k => ansLower.includes(k));
+  const isStrong = !isIgnorant && words.length >= 35 && matchedTech.length >= 3;
+
+  let adaptationType: AdaptationType = 'probe_missing';
+  let correctnessScore = 70;
+  let depthScore = 65;
+  let reasoningScore = 70;
+  let overallTurnScore = 68;
+  let strengths: string[] = [];
+  let missingConcepts: string[] = [];
+  let reasonForFollowUp = "";
+  let nextQuestionText = "";
+  let day = 10;
+
+  if (isIgnorant) {
+    adaptationType = 'simplified_basics';
+    correctnessScore = 30;
+    depthScore = 20;
+    reasoningScore = 30;
+    overallTurnScore = 28;
+    strengths = ["Honest acknowledgment of experience limit"];
+    missingConcepts = ["Core conceptual familiarity with the topic"];
+    reasonForFollowUp = `Candidate expressed uncertainty ('${answer.slice(0, 30)}...'), so the interviewer pivoted to a simplified fundamental question to test core concepts.`;
+    
+    // Choose simplified question based on turn
+    if (turnNum === 1) {
+      nextQuestionText = `No problem! Let's step back to the basics: In simple terms, what is the main purpose of vector embeddings when working with AI models?`;
+      day = 7;
+    } else if (turnNum === 2) {
+      nextQuestionText = `That's alright! Let's keep it simple: When searching through documents, what is the difference between keyword search and semantic search?`;
+      day = 8;
+    } else {
+      nextQuestionText = `No worries at all. Let's look at basic prompt design: What is one technique you use to guide an LLM to give reliable, structured answers?`;
+      day = 10;
+    }
+  } else if (isBrief) {
+    adaptationType = 'short_clarification';
+    correctnessScore = 60;
+    depthScore = 45;
+    reasoningScore = 55;
+    overallTurnScore = 53;
+    strengths = ["Direct answer attempt"];
+    missingConcepts = ["Technical detail depth", "Implementation specifics"];
+    reasonForFollowUp = `Candidate gave a brief response (${words.length} words). Asked a focused clarification question to probe specific implementation details.`;
+
+    const topicMentioned = matchedTech[0] || "that approach";
+    nextQuestionText = `You mentioned ${topicMentioned}. Could you elaborate on one specific challenge you faced when implementing that in practice?`;
+    day = 10;
+  } else if (isStrong) {
+    adaptationType = 'increased_difficulty';
+    correctnessScore = 92;
+    depthScore = 88;
+    reasoningScore = 90;
+    overallTurnScore = 90;
+    strengths = [
+      `Strong technical terminology (${matchedTech.slice(0, 3).join(", ")})`,
+      "Clear architectural reasoning"
+    ];
+    missingConcepts = ["Advanced production scale edge cases"];
+    reasonForFollowUp = `Candidate provided a detailed, technically solid answer. Increased difficulty to evaluate production edge cases, GPU resource limits, or latency trade-offs.`;
+
+    if (turnNum <= 2) {
+      nextQuestionText = `Excellent explanation. Given that strong foundation, how would you scale this pipeline to handle 100,000 queries per minute while keeping p99 latency under 50ms?`;
+      day = 8;
+    } else if (turnNum <= 4) {
+      nextQuestionText = `Very articulate. When deploying autonomous agents with external tool calling, how do you enforce strict security sandboxing and JSON schema validation?`;
+      day = 12;
+    } else {
+      nextQuestionText = `Impressive depth. In production Kubernetes clusters, how do you handle GPU memory allocation and fallback routing when a primary LLM endpoint experiences rate limits?`;
+      day = 31;
+    }
+  } else {
+    // Partially correct / missing key concepts
+    adaptationType = 'probe_missing';
+    correctnessScore = 75;
+    depthScore = 70;
+    reasoningScore = 72;
+    overallTurnScore = 72;
+    strengths = [
+      `Addressed core concept (${matchedTech[0] || "general architecture"})`,
+      "Understands basic workflow"
+    ];
+    missingConcepts = ["Quantitative performance metrics", "Error handling boundaries"];
+    reasonForFollowUp = `Candidate explained basic concepts but omitted trade-off analyses and error handling. Probed missing concepts explicitly.`;
+
+    if (ansLower.includes("chunk")) {
+      nextQuestionText = `You covered chunking nicely. How did you choose your token overlap size, and what happens when key context is split right across a boundary?`;
+      day = 7;
+    } else if (ansLower.includes("vector") || ansLower.includes("index")) {
+      nextQuestionText = `Got it. When picking a vector index, why did you select your specific index type (like HNSW vs IVF), and how did it affect memory vs search accuracy?`;
+      day = 8;
+    } else if (ansLower.includes("agent") || ansLower.includes("tool")) {
+      nextQuestionText = `Good summary. How do you prevent infinite execution loops when an agent repeatedly receives malformed or unexpected tool responses?`;
+      day = 16;
+    } else {
+      nextQuestionText = `Thank you. What specific metrics or benchmarking tools did you use to evaluate retrieval accuracy and response latency in your system?`;
+      day = 10;
+    }
+  }
+
+  const turnEval: TurnEvaluation = {
+    turnNumber: turnNum,
+    questionAsked: lastQuestion,
+    candidateAnswer: answer,
+    correctnessScore,
+    depthScore,
+    reasoningScore,
+    overallTurnScore,
+    strengths,
+    missingConcepts,
+    adaptationType,
+    reasonForFollowUp
+  };
+
+  return { turnEvaluation: turnEval, nextQuestionText, day };
+}
+
+/**
+ * Generate Final Synthesis Feedback Report based strictly on real turns
+ */
+export async function generateFinalFeedback(session: InterviewSessionState): Promise<FeedbackReportPayload> {
+  const ai = getGeminiClient();
+  const c = session.candidate;
+  const turns = session.turns;
+
+  if (ai && turns.length > 0) {
     try {
-      const transcript = session.history.map(m => `${m.role.toUpperCase()}: ${m.content}`).join("\n");
-
       const prompt = `You are the lead AI Evaluator for the 31-Day Enterprise AI Cohort.
-Analyze the candidate's complete technical interview transcript and generate an actionable Feedback Report.
+Analyze the candidate's actual turn-by-turn interview evaluation records and generate a comprehensive final report.
 
-Candidate:
-Name: ${c.member.name}
-Role: ${c.member.jobRole} (${c.member.yearsExperience} yrs exp)
-Missions Completed: ${c.signals.missionsCompleted}/31
+Candidate Profile:
+- Name: ${c.member.name}
+- Role: ${c.member.jobRole} (${c.member.yearsExperience} years exp)
 
-Interview Transcript:
-${transcript}
+Turn-by-Turn Actual Interview Data:
+${JSON.stringify(turns, null, 2)}
 
 CRITICAL INSTRUCTIONS:
-Base all scores, readiness level, summaries, recommendations, strengths, weaknesses, and topics to revise strictly on ${c.member.name}'s actual interview answers in this transcript.
+1. Calculate overallScore and category scores strictly as the mathematical average of the candidates' turn evaluations.
+2. Extract strengths and weaknesses/gaps strictly from the actual turn data provided. Do NOT invent achievements or topics not discussed in the turns.
+3. Include the exact "turns" array in the output payload.
 
-Provide JSON strictly matching:
-- "overallScore": number (0-100 calculated from answer quality, detail depth, and technical accuracy)
-- "readinessLevel": string ("Production Ready" | "Interview Ready" | "Developing Depth" | "Needs Core Revision")
-- "interviewSummary": string (2-3 sentence overview of this specific interview performance)
-- "summary": string (concise summary)
-- "strengths": array of 3-5 specific technical strengths demonstrated in the interview
-- "weaknesses": array of 2-4 technical weaknesses or missed points in the interview
-- "topicsToRevise": array of 2-4 technical topics to revise
-- "recommendations": array of 3-4 concrete, actionable recommendations for improvement
+Return JSON strictly matching:
+{
+  "overallScore": number (0-100),
+  "readinessLevel": "Production Ready" | "Interview Ready" | "Developing Depth" | "Needs Core Revision",
+  "interviewSummary": string (2-3 sentences referencing actual candidate answers across turns),
+  "summary": string,
+  "scores": {
+    "communicationClarity": number,
+    "technicalKnowledge": number,
+    "problemSolving": number,
+    "culturalFit": number
+  },
+  "statusLabels": {
+    "communicationClarity": "Success" | "Warning" | "Needs Focus",
+    "technicalKnowledge": "Success" | "Warning" | "Needs Focus",
+    "problemSolving": "Success" | "Warning" | "Needs Focus",
+    "culturalFit": "Success" | "Warning" | "Needs Focus"
+  },
+  "summaries": {
+    "communicationClarity": string,
+    "technicalKnowledge": string,
+    "problemSolving": string,
+    "culturalFit": string
+  },
+  "strengths": ["string"],
+  "weaknesses": ["string"],
+  "gaps": ["string"],
+  "topicsToRevise": ["string"],
+  "recommendations": ["string"],
+  "next": ["string"]
+}
 `;
 
       const response = await callGeminiApi(ai, {
@@ -395,141 +634,141 @@ Provide JSON strictly matching:
               readinessLevel: { type: Type.STRING },
               interviewSummary: { type: Type.STRING },
               summary: { type: Type.STRING },
+              scores: {
+                type: Type.OBJECT,
+                properties: {
+                  communicationClarity: { type: Type.NUMBER },
+                  technicalKnowledge: { type: Type.NUMBER },
+                  problemSolving: { type: Type.NUMBER },
+                  culturalFit: { type: Type.NUMBER }
+                },
+                required: ["communicationClarity", "technicalKnowledge", "problemSolving", "culturalFit"]
+              },
+              statusLabels: {
+                type: Type.OBJECT,
+                properties: {
+                  communicationClarity: { type: Type.STRING },
+                  technicalKnowledge: { type: Type.STRING },
+                  problemSolving: { type: Type.STRING },
+                  culturalFit: { type: Type.STRING }
+                },
+                required: ["communicationClarity", "technicalKnowledge", "problemSolving", "culturalFit"]
+              },
+              summaries: {
+                type: Type.OBJECT,
+                properties: {
+                  communicationClarity: { type: Type.STRING },
+                  technicalKnowledge: { type: Type.STRING },
+                  problemSolving: { type: Type.STRING },
+                  culturalFit: { type: Type.STRING }
+                },
+                required: ["communicationClarity", "technicalKnowledge", "problemSolving", "culturalFit"]
+              },
               strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
               weaknesses: { type: Type.ARRAY, items: { type: Type.STRING } },
+              gaps: { type: Type.ARRAY, items: { type: Type.STRING } },
               topicsToRevise: { type: Type.ARRAY, items: { type: Type.STRING } },
-              recommendations: { type: Type.ARRAY, items: { type: Type.STRING } }
+              recommendations: { type: Type.ARRAY, items: { type: Type.STRING } },
+              next: { type: Type.ARRAY, items: { type: Type.STRING } }
             },
-            required: ["overallScore", "readinessLevel", "interviewSummary", "summary", "strengths", "weaknesses", "topicsToRevise", "recommendations"]
+            required: [
+              "overallScore",
+              "readinessLevel",
+              "interviewSummary",
+              "summary",
+              "scores",
+              "statusLabels",
+              "summaries",
+              "strengths",
+              "weaknesses",
+              "gaps",
+              "topicsToRevise",
+              "recommendations",
+              "next"
+            ]
           }
         }
       });
 
       if (response && response.text) {
         const parsed = JSON.parse(response.text);
-        if (parsed.summary || parsed.interviewSummary) {
-          const strengths = parsed.strengths || ["Strong technical response depth", "Clear domain articulation"];
-          const weaknesses = parsed.weaknesses || ["Could elaborate further on system latency trade-offs"];
-          const recs = parsed.recommendations || ["Practice benchmarking chunk size vs context retrieval accuracy"];
+        if (parsed.overallScore !== undefined) {
           return {
-            overallScore: parsed.overallScore || 82,
-            readinessLevel: parsed.readinessLevel || "Interview Ready",
-            interviewSummary: parsed.interviewSummary || parsed.summary,
-            summary: parsed.summary || parsed.interviewSummary,
-            strengths,
-            weaknesses,
-            gaps: weaknesses,
-            topicsToRevise: parsed.topicsToRevise || ["Vector Search Indexing", "System Scale Trade-offs"],
-            recommendations: recs,
-            next: recs
+            ...parsed,
+            candidateName: c.member.name,
+            candidateRole: c.member.jobRole,
+            candidateId: c.member.id,
+            turns
           };
         }
       }
     } catch (e: any) {
-      console.warn("Gemini Feedback generation warning (falling back):", e?.message || e);
+      console.warn("Gemini Report Generation warning (falling back to turn aggregator):", e?.message || e);
     }
   }
 
-  // Dynamic fallback feedback generator based on candidate transcript & response analysis
-  const userMsgs = session.history.filter(m => m.role === 'user');
-  const userTexts = userMsgs.map(m => m.content.trim());
-  const allText = userTexts.join(" ").toLowerCase();
-
-  const detailedAnswers = userTexts.filter(t => t.length > 30 && !t.toLowerCase().includes("skip"));
-  const briefOrSkipped = userTexts.filter(t => t.length <= 30 || t.toLowerCase().includes("skip"));
-
-  const completionRatio = Math.min(1, userMsgs.length > 0 ? detailedAnswers.length / userMsgs.length : 0);
-  const keywordHits = ["vector", "chunk", "embedding", "rag", "retriev", "agent", "mcp", "k8s", "docker", "trade-off", "latency", "schema", "prompt"]
-    .filter(kw => allText.includes(kw));
-
-  const baseScore = Math.round(completionRatio * 60 + keywordHits.length * 3 + (detailedAnswers.length * 2));
-  const overallScore = Math.min(96, Math.max(42, baseScore));
+  // Deterministic Turn Aggregator Report
+  const totalTurns = turns.length || 1;
+  const avgOverall = Math.round(turns.reduce((acc, t) => acc + t.overallTurnScore, 0) / totalTurns);
+  const avgTech = Math.round(turns.reduce((acc, t) => acc + t.correctnessScore, 0) / totalTurns);
+  const avgDepth = Math.round(turns.reduce((acc, t) => acc + t.depthScore, 0) / totalTurns);
+  const avgReasoning = Math.round(turns.reduce((acc, t) => acc + t.reasoningScore, 0) / totalTurns);
+  const avgCultural = Math.min(95, Math.max(60, Math.round((avgDepth + avgReasoning) / 2)));
 
   let readinessLevel = "Needs Core Revision";
-  if (overallScore >= 85) readinessLevel = "Production Ready";
-  else if (overallScore >= 75) readinessLevel = "Interview Ready";
-  else if (overallScore >= 60) readinessLevel = "Developing Depth";
+  if (avgOverall >= 85) readinessLevel = "Production Ready";
+  else if (avgOverall >= 75) readinessLevel = "Interview Ready";
+  else if (avgOverall >= 60) readinessLevel = "Developing Depth";
 
-  const curriculumDayTitles: Record<number, string> = {
-    7: "Embeddings & Vector Space",
-    8: "Vector Search & Indexing",
-    10: "Advanced RAG & Grounding",
-    12: "Structured Outputs & Function Calling",
-    16: "ReAct Agents & Loop Control",
-    22: "Multi-Agent Orchestration",
-    28: "Model Context Protocol (MCP)",
-    31: "Kubernetes & Production Deployment"
+  const allStrengths = Array.from(new Set(turns.flatMap(t => t.strengths))).filter(Boolean);
+  const allGaps = Array.from(new Set(turns.flatMap(t => t.missingConcepts))).filter(Boolean);
+
+  const getLabel = (s: number) => s >= 80 ? "Success" : s >= 65 ? "Warning" : "Needs Focus";
+
+  const statusLabels = {
+    communicationClarity: getLabel(avgDepth),
+    technicalKnowledge: getLabel(avgTech),
+    problemSolving: getLabel(avgReasoning),
+    culturalFit: getLabel(avgCultural)
   };
 
-  const coveredDayNames = session.coveredDays.map(d => curriculumDayTitles[d] || `Day ${d}`);
-  const allDays = [7, 8, 10, 12, 16, 22, 28, 31];
-  const missedDays = allDays.filter(d => !session.coveredDays.includes(d));
-  const missedDayNames = missedDays.map(d => curriculumDayTitles[d] || `Day ${d}`);
+  const summaries = {
+    communicationClarity: `${c.member.name} communicated with an average response depth score of ${avgDepth}% across ${totalTurns} adaptive turns.`,
+    technicalKnowledge: `Technical correctness was evaluated at ${avgTech}% based on direct candidate answers in the interview.`,
+    problemSolving: `Problem solving and architectural reasoning achieved ${avgReasoning}% based on evidence from answer explanations.`,
+    culturalFit: `Professional engagement and collaborative communication tone scored ${avgCultural}%.`
+  };
 
-  // Dynamic Strengths
-  const strengths: string[] = [];
-  if (allText.includes("chunk") || allText.includes("embedding") || allText.includes("vector")) {
-    strengths.push(`Demonstrated solid understanding of vector embeddings and document chunking strategies.`);
-  }
-  if (allText.includes("rag") || allText.includes("retriev") || allText.includes("rerank") || allText.includes("prompt")) {
-    strengths.push(`Articulated clear knowledge of context retrieval grounding and noise reduction in RAG pipelines.`);
-  }
-  if (allText.includes("agent") || allText.includes("tool") || allText.includes("function") || allText.includes("schema")) {
-    strengths.push(`Explained agentic execution control and tool schema validation effectively.`);
-  }
-  if (allText.includes("docker") || allText.includes("k8s") || allText.includes("kubernetes") || allText.includes("mcp")) {
-    strengths.push(`Addressed production containerization, infrastructure scaling, or Model Context Protocol boundaries.`);
-  }
-  if (strengths.length < 2) {
-    strengths.push(`Active technical communication aligned with the ${c.member.jobRole} track.`);
-    strengths.push(`Direct engagement across candidate's attempted curriculum modules.`);
-  }
+  const recommendations = allGaps.length > 0 
+    ? allGaps.map(g => `Practice and review concepts related to: ${g}`)
+    : ["Continue practicing live system design discussions and trade-off analyses."];
 
-  // Dynamic Weaknesses
-  const weaknesses: string[] = [];
-  if (briefOrSkipped.length > 0) {
-    weaknesses.push(`Gave brief or minimal answers on ${briefOrSkipped.length} question(s), requiring deeper technical elaboration.`);
-  }
-  if (missedDayNames.length > 0) {
-    weaknesses.push(`Did not complete evaluation prompts on: ${missedDayNames.slice(0, 3).join(", ")}.`);
-  }
-  if (!allText.includes("latency") && !allText.includes("metric") && !allText.includes("benchmark")) {
-    weaknesses.push(`Lacked quantitative performance benchmarks or latency metrics in technical explanations.`);
-  }
-  if (weaknesses.length < 2) {
-    weaknesses.push(`Could further elaborate on edge case failure modes and error recovery strategies.`);
-  }
+  const topicsToRevise = allGaps.slice(0, 4);
 
-  // Dynamic Topics to Revise
-  const topicsToRevise = Array.from(new Set([
-    ...missedDayNames,
-    ...(briefOrSkipped.length > 0 ? ["Low-Latency Prompting & Context Optimization"] : []),
-    "Production System Benchmarking & Microservice Scale"
-  ])).slice(0, 4);
-
-  // Dynamic Recommendations
-  const recommendations: string[] = [];
-  if (briefOrSkipped.length > 0) {
-    recommendations.push(`Practice elaborating with complete technical examples on brief topics (${missedDayNames.slice(0, 2).join(", ")}).`);
-  }
-  recommendations.push(`Practice articulating trade-off analyses (e.g., accuracy vs latency, flat index vs HNSW) in technical discussions.`);
-  recommendations.push(`Build hands-on benchmarks comparing chunk sizes and embedding models for ${c.member.jobRole} workflows.`);
-  if (recommendations.length < 3) {
-    recommendations.push(`Set up observability and monitoring for live model endpoints using Prometheus metrics.`);
-  }
-
-  const interviewSummary = `${c.member.name} (${c.member.jobRole}, ${c.member.yearsExperience} yrs experience) completed ${detailedAnswers.length} of ${userMsgs.length || 8} questions with detailed responses (${Math.round(completionRatio * 100)}% detail depth). Covered topics included ${coveredDayNames.slice(0, 3).join(", ") || 'Core AI Architectures'}. ${briefOrSkipped.length > 0 ? `Further study is recommended on skipped or brief topics.` : `Performance demonstrated strong readiness across the curriculum.`}`;
+  const summaryText = `${c.member.name} (${c.member.jobRole}) completed a ${totalTurns}-turn adaptive technical interview. Overall score was ${avgOverall}% (${readinessLevel}). Performance reflected key strengths in ${allStrengths.slice(0, 2).join(" and ") || "technical communication"}.`;
 
   return {
-    overallScore,
+    overallScore: avgOverall,
     readinessLevel,
-    interviewSummary,
-    summary: interviewSummary,
-    strengths,
-    weaknesses,
-    gaps: weaknesses,
+    interviewSummary: summaryText,
+    summary: summaryText,
+    scores: {
+      communicationClarity: avgDepth,
+      technicalKnowledge: avgTech,
+      problemSolving: avgReasoning,
+      culturalFit: avgCultural
+    },
+    statusLabels,
+    summaries,
+    strengths: allStrengths.length > 0 ? allStrengths : ["Active technical participation"],
+    weaknesses: allGaps.length > 0 ? allGaps : ["Further practice on complex trade-offs"],
+    gaps: allGaps,
     topicsToRevise,
     recommendations,
-    next: recommendations
+    next: recommendations,
+    turns,
+    candidateName: c.member.name,
+    candidateRole: c.member.jobRole,
+    candidateId: c.member.id
   };
 }
